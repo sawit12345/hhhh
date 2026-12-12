@@ -47,6 +47,7 @@ jobs:
             echo "start=$(date +%s)"
             echo "run=$run"
             echo "left=$((total - run))"
+            echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore home
@@ -70,23 +71,38 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install tools
-        run: |
-          npm install -g @openai/codex
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
-          sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
-          curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz | sudo tar -xz -C /usr/local/bin filebrowser
-
-      - name: Find upstream commit
-        id: upstream
-        run: echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
-
-      # codex-web builds itself at install time (about 2.5 minutes), so keep that install between runs.
       - id: cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/npm
-          key: codex-web-npm-${{ steps.upstream.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/codex-web
+            ${{ runner.temp }}/cache
+          key: codex-web-${{ steps.plan.outputs.sha }}
+
+      - name: Install tools
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          SHA: ${{ steps.plan.outputs.sha }}
+        run: |
+          npm install -g @openai/codex --no-audit --no-fund &
+          p1=$!
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared" &
+          p2=$!
+          curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz -o "$RUNNER_TEMP/filebrowser.tar.gz" &
+          p3=$!
+          if [ "$CACHE_HIT" != "true" ]; then
+            mkdir -p "$RUNNER_TEMP/codex-web"
+            npm_config_cache="$RUNNER_TEMP/npm-tmp" npm install --prefix "$RUNNER_TEMP/codex-web" --no-save --no-audit --no-fund "github:0xcaff/codex-web#$SHA" &
+            p4=$!
+          fi
+          wait "$p1" "$p2" "$p3"
+          if [ -n "${p4:-}" ]; then
+            wait "$p4"
+            rm -rf "$RUNNER_TEMP/npm-tmp"
+          fi
+          sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+          sudo tar -xz -C /usr/local/bin -f "$RUNNER_TEMP/filebrowser.tar.gz" filebrowser
+          rm -f "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/filebrowser.tar.gz"
 
       - name: Start
         id: start
@@ -122,28 +138,6 @@ jobs:
             return 1
           }
 
-          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
-          start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
-
-          tunnel files-tunnel 8081; files_url=$url
-          tunnel codex-tunnel 8214; codex_url=$url
-          echo "codex=$codex_url" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Session"
-            echo "- Files, ready in seconds: $files_url"
-            echo "- Codex, ready when the Wait for Codex step turns green: $codex_url"
-            echo "- Up until $(date -u -d "@$((START + RUN * 60))" '+%H:%M UTC'). To stop early and save, create a file named STOP in the file manager."
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "::notice title=Files::$files_url"
-          echo "::notice title=Codex::$codex_url"
-
-      - name: Wait for Codex
-        env:
-          START: ${{ steps.plan.outputs.start }}
-          CODEX_URL: ${{ steps.start.outputs.codex }}
-        run: |
-          logs="$RUNNER_TEMP/logs"
-
           wait_up() {
             local t0=$SECONDS
             local p
@@ -160,24 +154,41 @@ jobs:
               fi
               echo "$2 starting, $(($(date +%s) - START))s into the run. Last log line"
               tail -n 1 "$logs/$2.log" | cut -c1-200
-              sleep 10
+              sleep 2
             done
             echo "::error::$2 did not start in 10 minutes"
             tail -n 60 "$logs/$2.log"
             return 1
           }
 
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" "$RUNNER_TEMP/codex-web/node_modules/.bin/codex-web"
+          start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
+
+          tunnel files-tunnel 8081; files_url=$url
+          tunnel codex-tunnel 8214; codex_url=$url
+          echo "codex=$codex_url" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Session"
+            echo "- Files: $files_url"
+            echo "- Codex: $codex_url"
+            echo "- Up until $(date -u -d "@$((START + RUN * 60))" '+%H:%M UTC'). To stop early and save, create a file named STOP in the file manager."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Files::$files_url"
+          echo "::notice title=Codex::$codex_url"
+
           wait_up 8081 filebrowser
           wait_up 8214 codex-web
-          echo "CODEX IS READY  $CODEX_URL"
+          echo "CODEX IS READY  $codex_url"
 
       # Saved here instead of at job end, because a cache only saves when the whole job succeeds.
       - name: Save codex-web install
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/npm
-          key: codex-web-npm-${{ steps.upstream.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/codex-web
+            ${{ runner.temp }}/cache
+          key: codex-web-${{ steps.plan.outputs.sha }}
 
       - name: Hold
         id: hold

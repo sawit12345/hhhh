@@ -81,31 +81,24 @@ jobs:
         id: upstream
         run: echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
 
-      # codex-web builds itself at install time (download, patch, two builds), so keep that install between runs.
-      - uses: actions/cache@v4
+      # codex-web builds itself at install time (about 2.5 minutes), so keep that install between runs.
+      - id: cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/npm
           key: codex-web-npm-${{ steps.upstream.outputs.sha }}
 
-      - name: Serve
-        id: serve
+      - name: Start
+        id: start
         env:
           START: ${{ steps.plan.outputs.start }}
           RUN: ${{ steps.plan.outputs.run }}
         run: |
-          end=$((START + RUN * 60))
           logs="$RUNNER_TEMP/logs"
           mkdir -p "$logs"
           rm -f "$HOME_DIR/STOP"
-          declare -A pid
 
-          start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 & pid[$n]=$!; }
-          stop() {
-            for p in "${pid[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
-            sleep 5
-            for p in "${pid[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
-          }
-          trap stop EXIT
+          start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 </dev/null & echo "$n $!" >> "$RUNNER_TEMP/pids"; }
 
           # Sets $url.
           await_url() {
@@ -119,19 +112,45 @@ jobs:
             return 1
           }
 
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
+          start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
+          start files-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8081
+          start codex-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8214
+
+          await_url files-tunnel; files_url=$url
+          await_url codex-tunnel; codex_url=$url
+          echo "codex=$codex_url" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Session"
+            echo "- Files, ready in seconds: $files_url"
+            echo "- Codex, ready when the Wait for Codex step turns green: $codex_url"
+            echo "- Up until $(date -u -d "@$((START + RUN * 60))" '+%H:%M UTC'). To stop early and save, create a file named STOP in the file manager."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Files::$files_url"
+          echo "::notice title=Codex::$codex_url"
+
+      - name: Wait for Codex
+        env:
+          START: ${{ steps.plan.outputs.start }}
+          CODEX_URL: ${{ steps.start.outputs.codex }}
+        run: |
+          logs="$RUNNER_TEMP/logs"
+
           wait_up() {
             local t0=$SECONDS
+            local p
+            p=$(awk -v n="$2" '$1 == n { print $2 }' "$RUNNER_TEMP/pids")
             while [ $((SECONDS - t0)) -lt 600 ]; do
               if curl -s -o /dev/null -m 5 "http://127.0.0.1:$1"; then
-                echo "$2 is ready at ${SECONDS}s"
+                echo "$2 is ready, $(($(date +%s) - START))s into the run"
                 return 0
               fi
-              if ! kill -0 "${pid[$2]}" 2>/dev/null; then
+              if ! kill -0 "$p" 2>/dev/null; then
                 echo "::error::$2 exited during startup"
                 tail -n 60 "$logs/$2.log"
                 return 1
               fi
-              echo "$2 starting, ${SECONDS}s so far. Last log line"
+              echo "$2 starting, $(($(date +%s) - START))s into the run. Last log line"
               tail -n 1 "$logs/$2.log" | cut -c1-200
               sleep 10
             done
@@ -140,31 +159,33 @@ jobs:
             return 1
           }
 
-          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
-          start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
-          start files-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8081
-          start codex-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8214
-
-          await_url files-tunnel; files_url=$url
-          await_url codex-tunnel; codex_url=$url
-          echo "Up until $(date -u -d "@$end" '+%H:%M UTC'). To stop early and save, create a file named STOP in the file manager."
-          echo "FILES  $files_url"
-          echo "CODEX  $codex_url  (still starting, wait for the line below)"
-          echo "::notice title=Files::$files_url"
-          echo "::notice title=Codex::$codex_url"
-
           wait_up 8081 filebrowser
           wait_up 8214 codex-web
-          echo "CODEX IS READY  $codex_url"
+          echo "CODEX IS READY  $CODEX_URL"
 
+      # Saved here instead of at job end, because a cache only saves when the whole job succeeds.
+      - name: Save codex-web install
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/npm
+          key: codex-web-npm-${{ steps.upstream.outputs.sha }}
+
+      - name: Hold
+        id: hold
+        env:
+          START: ${{ steps.plan.outputs.start }}
+          RUN: ${{ steps.plan.outputs.run }}
+        run: |
+          end=$((START + RUN * 60))
           while [ "$(date +%s)" -lt "$end" ]; do
             if [ -e "$HOME_DIR/STOP" ]; then
               echo "stopped=true" >> "$GITHUB_OUTPUT"
               break
             fi
-            for n in "${!pid[@]}"; do
-              kill -0 "${pid[$n]}" 2>/dev/null || { echo "::error::$n exited"; tail -n 40 "$logs/$n.log"; exit 1; }
-            done
+            while read -r n p; do
+              kill -0 "$p" 2>/dev/null || { echo "::error::$n exited"; tail -n 40 "$RUNNER_TEMP/logs/$n.log"; exit 1; }
+            done < "$RUNNER_TEMP/pids"
             sleep 15
           done
           rm -f "$HOME_DIR/STOP"
@@ -172,6 +193,11 @@ jobs:
       - name: Save home
         if: always() && steps.restore.outcome == 'success'
         run: |
+          if [ -f "$RUNNER_TEMP/pids" ]; then
+            while read -r _ p; do kill -TERM -- "-$p" 2>/dev/null || true; done < "$RUNNER_TEMP/pids"
+            sleep 5
+            while read -r _ p; do kill -KILL -- "-$p" 2>/dev/null || true; done < "$RUNNER_TEMP/pids"
+          fi
           ts=$(date -u +%Y%m%dT%H%M%SZ)
           out="$RUNNER_TEMP/save"
           mkdir -p "$out"
@@ -185,5 +211,5 @@ jobs:
           done
 
       - name: Continue
-        if: steps.plan.outputs.left != '0' && steps.serve.outputs.stopped != 'true'
+        if: steps.plan.outputs.left != '0' && steps.hold.outputs.stopped != 'true'
         run: gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" -f minutes="${{ steps.plan.outputs.left }}"

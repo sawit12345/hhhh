@@ -77,12 +77,6 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
           curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz | sudo tar -xz -C /usr/local/bin filebrowser
 
-      - name: Codex sign-in (first run only)
-        run: |
-          [ -s "$HOME_DIR/.codex/auth.json" ] && exit 0
-          echo "Open the URL below and enter the code. It expires in about 15 minutes."
-          HOME="$HOME_DIR" timeout 20m codex login --device-auth
-
       - name: Serve
         id: serve
         env:

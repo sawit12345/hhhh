@@ -43,11 +43,14 @@ jobs:
           [[ "$MINUTES" =~ ^[0-9]{1,13}$ ]] || { echo "::error::minutes must be a whole number from 0 to 9999999999999"; exit 1; }
           total=$((10#$MINUTES))
           run=$(( total < CAP ? total : CAP ))
+          sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)
+          codex_ver=$(curl -fsSL "https://raw.githubusercontent.com/0xcaff/codex-web/$sha/nix/codex/default.nix" 2>/dev/null | sed -n 's/.*version = "\([^"]*\)".*/\1/p' | head -n1 || true)
           {
             echo "start=$(date +%s)"
             echo "run=$run"
             echo "left=$((total - run))"
-            echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)"
+            echo "sha=$sha"
+            echo "codex_ver=${codex_ver:-latest}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore home
@@ -64,7 +67,7 @@ jobs:
           mkdir -p "$dl"
           gh release download "$TAG" --pattern "$base.tar.zst.*" --dir "$dl"
           cat "$dl/$base".tar.zst.* | zstd -dc | tar -x -C "$HOME_DIR"
-          rm -rf "$dl"
+          rm -rf "$dl" "$HOME_DIR/.local/state/codex/logs"
           du -sh "$HOME_DIR"
 
       - uses: actions/setup-node@v4
@@ -82,8 +85,9 @@ jobs:
       - name: Install tools
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          CODEX_VER: ${{ steps.plan.outputs.codex_ver }}
         run: |
-          npm install -g @openai/codex --no-audit --no-fund &
+          npm install -g "@openai/codex@$CODEX_VER" --no-audit --no-fund &
           p1=$!
           curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared" &
           p2=$!
@@ -157,7 +161,7 @@ jobs:
           }
 
           codex_bin=$(node -pe "const b=require('$RUNNER_TEMP/codex-web/package.json').bin; typeof b==='string'?b:b['codex-web']||Object.values(b)[0]")
-          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" node "$RUNNER_TEMP/codex-web/$codex_bin"
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" XDG_STATE_HOME="$RUNNER_TEMP/state" node "$RUNNER_TEMP/codex-web/$codex_bin"
           start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
 
           tunnel files-tunnel 8081; files_url=$url

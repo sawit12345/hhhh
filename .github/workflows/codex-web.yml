@@ -100,25 +100,33 @@ jobs:
 
           start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 </dev/null & echo "$n $!" >> "$RUNNER_TEMP/pids"; }
 
-          # Sets $url.
-          await_url() {
-            for _ in $(seq 60); do
-              url=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' "$logs/$1.log" | grep -v '^https://api\.' | head -n1 || true)
-              if [ -n "$url" ]; then return 0; fi
-              sleep 1
+          # Sets $url. Cloudflare rate limits quick tunnels (HTTP 429), so retry with a growing pause.
+          tunnel() {
+            local n=$1 port=$2 p
+            for attempt in 1 2 3 4 5 6; do
+              start "$n" cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$port"
+              p=$(awk -v n="$n" '$1 == n { print $2 }' "$RUNNER_TEMP/pids")
+              for _ in $(seq 30); do
+                url=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' "$logs/$n.log" | grep -v '^https://api\.' | head -n1 || true)
+                if [ -n "$url" ]; then return 0; fi
+                kill -0 "$p" 2>/dev/null || break
+                sleep 1
+              done
+              echo "$n attempt $attempt of 6 failed. Last log lines"
+              tail -n 3 "$logs/$n.log"
+              kill -KILL -- "-$p" 2>/dev/null || true
+              sed -i "/^$n /d" "$RUNNER_TEMP/pids"
+              if [ "$attempt" -lt 6 ]; then sleep $((attempt * 10)); fi
             done
-            echo "::error::$1 produced no URL"
-            tail -n 60 "$logs/$1.log"
+            echo "::error::$n failed after 6 attempts"
             return 1
           }
 
           start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
           start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
-          start files-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8081
-          start codex-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8214
 
-          await_url files-tunnel; files_url=$url
-          await_url codex-tunnel; codex_url=$url
+          tunnel files-tunnel 8081; files_url=$url
+          tunnel codex-tunnel 8214; codex_url=$url
           echo "codex=$codex_url" >> "$GITHUB_OUTPUT"
           {
             echo "### Session"

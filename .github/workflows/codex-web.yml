@@ -1,0 +1,179 @@
+name: codex-web
+
+run-name: "codex-web (${{ inputs.minutes }} min)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes to stay up (0 to 9999999999999). Anything over 330 chains into follow-up runs."
+        default: "330"
+        required: true
+        type: string
+
+permissions:
+  contents: write # the home snapshot lives in a release
+  actions: write # lets a run start the next link of the chain
+
+# One session at a time, so two runs never write the same snapshot.
+concurrency:
+  group: codex-web
+  cancel-in-progress: false
+
+env:
+  CAP: 330 # minutes served per run. The other 30 of the 360-minute job limit are for saving.
+  TAG: home-storage
+  HOME_DIR: /home/runner/home
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" != true ]; then
+            echo "::error::This repo is public, so the saved home (Codex login included) would be downloadable by anyone. Make the repo private."
+            exit 1
+          fi
+          [[ "$MINUTES" =~ ^[0-9]{1,13}$ ]] || { echo "::error::minutes must be a whole number from 0 to 9999999999999"; exit 1; }
+          total=$((10#$MINUTES))
+          run=$(( total < CAP ? total : CAP ))
+          {
+            echo "start=$(date +%s)"
+            echo "run=$run"
+            echo "left=$((total - run))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore home
+        id: restore
+        run: |
+          mkdir -p "$HOME_DIR"
+          marker=$(gh release view "$TAG" --json assets --jq '[.assets[].name | select(endswith(".done"))] | sort | last // empty' 2>/dev/null || true)
+          if [ -z "$marker" ]; then
+            echo "No snapshot yet. Starting with an empty home."
+            exit 0
+          fi
+          base=${marker%.done}
+          dl="$RUNNER_TEMP/restore"
+          mkdir -p "$dl"
+          gh release download "$TAG" --pattern "$base.tar.zst.*" --dir "$dl"
+          cat "$dl/$base".tar.zst.* | zstd -dc | tar -x -C "$HOME_DIR"
+          rm -rf "$dl"
+          du -sh "$HOME_DIR"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install tools
+        run: |
+          npm install -g @openai/codex
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
+          sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+          curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz | sudo tar -xz -C /usr/local/bin filebrowser
+
+      - name: Codex sign-in (first run only)
+        run: |
+          [ -s "$HOME_DIR/.codex/auth.json" ] && exit 0
+          echo "Open the URL below and enter the code. It expires in about 15 minutes."
+          HOME="$HOME_DIR" timeout 20m codex login --device-auth
+
+      - name: Serve
+        id: serve
+        env:
+          START: ${{ steps.plan.outputs.start }}
+          RUN: ${{ steps.plan.outputs.run }}
+        run: |
+          end=$((START + RUN * 60))
+          logs="$RUNNER_TEMP/logs"
+          mkdir -p "$logs"
+          rm -f "$HOME_DIR/STOP"
+          pids=()
+
+          start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 & pids+=($!); }
+          stop() {
+            for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+            sleep 5
+            for p in "${pids[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
+          }
+          trap stop EXIT
+
+          wait_up() {
+            for _ in $(seq 300); do
+              curl -s -o /dev/null "http://127.0.0.1:$1" && return 0
+              sleep 2
+            done
+            echo "::error::$2 did not start"
+            tail -n 60 "$logs/$2.log"
+            return 1
+          }
+
+          # Sets $url. Not a command substitution, so $pids keeps the tunnel.
+          tunnel() {
+            start "$1-tunnel" cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$2"
+            for _ in $(seq 60); do
+              url=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' "$logs/$1-tunnel.log" | grep -v '^https://api\.' | head -n1 || true)
+              [ -n "$url" ] && return 0
+              sleep 1
+            done
+            echo "::error::$1 tunnel produced no URL"
+            tail -n 60 "$logs/$1-tunnel.log"
+            return 1
+          }
+
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
+          start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
+          wait_up 8214 codex-web
+          wait_up 8081 filebrowser
+          tunnel codex 8214; codex_url=$url
+          tunnel files 8081; files_url=$url
+
+          {
+            echo "### Session is up until $(date -u -d "@$end" '+%H:%M UTC')"
+            echo "- Codex: $codex_url"
+            echo "- Files: $files_url"
+            echo "- To stop early and save, create a file named STOP in the file manager."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Codex::$codex_url"
+          echo "::notice title=Files::$files_url"
+
+          while [ "$(date +%s)" -lt "$end" ]; do
+            if [ -e "$HOME_DIR/STOP" ]; then
+              echo "stopped=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            for p in "${pids[@]}"; do
+              kill -0 "$p" 2>/dev/null || { echo "::error::a service exited"; tail -n 40 "$logs"/*.log; exit 1; }
+            done
+            sleep 15
+          done
+          rm -f "$HOME_DIR/STOP"
+
+      - name: Save home
+        if: always() && steps.restore.outcome == 'success'
+        run: |
+          ts=$(date -u +%Y%m%dT%H%M%SZ)
+          out="$RUNNER_TEMP/save"
+          mkdir -p "$out"
+          tar -C "$HOME_DIR" -cf - . | zstd -T0 -3 | split -b 1900M -d -a 3 - "$out/home-$ts.tar.zst."
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$GITHUB_SHA" --title "home storage" --notes "Rolling snapshot of the persistent home directory." --prerelease
+          gh release upload "$TAG" "$out"/home-"$ts".tar.zst.* --clobber
+          echo ok > "$out/home-$ts.done"
+          gh release upload "$TAG" "$out/home-$ts.done" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' | { grep -v "^home-$ts\." || true; } | while read -r name; do
+            gh release delete-asset "$TAG" "$name" --yes
+          done
+
+      - name: Continue
+        if: steps.plan.outputs.left != '0' && steps.serve.outputs.stopped != 'true'
+        run: gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME" -f minutes="${{ steps.plan.outputs.left }}"

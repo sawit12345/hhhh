@@ -82,27 +82,22 @@ jobs:
       - name: Install tools
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-          SHA: ${{ steps.plan.outputs.sha }}
         run: |
           npm install -g @openai/codex --no-audit --no-fund &
           p1=$!
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared" &
+          curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared" &
           p2=$!
-          curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz -o "$RUNNER_TEMP/filebrowser.tar.gz" &
+          curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz -o "$RUNNER_TEMP/filebrowser.tar.gz" &
           p3=$!
-          if [ "$CACHE_HIT" != "true" ]; then
-            mkdir -p "$RUNNER_TEMP/codex-web"
-            npm_config_cache="$RUNNER_TEMP/npm-tmp" npm install --prefix "$RUNNER_TEMP/codex-web" --no-save --no-audit --no-fund "github:0xcaff/codex-web#$SHA" &
-            p4=$!
-          fi
           wait "$p1" "$p2" "$p3"
-          if [ -n "${p4:-}" ]; then
-            wait "$p4"
-            rm -rf "$RUNNER_TEMP/npm-tmp"
-          fi
           sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
           sudo tar -xz -C /usr/local/bin -f "$RUNNER_TEMP/filebrowser.tar.gz" filebrowser
           rm -f "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/filebrowser.tar.gz"
+          if [ "$CACHE_HIT" != "true" ]; then
+            rm -rf "$RUNNER_TEMP/codex-web"
+            git clone --depth 1 https://github.com/0xcaff/codex-web.git "$RUNNER_TEMP/codex-web"
+            npm --prefix "$RUNNER_TEMP/codex-web" install --no-audit --no-fund
+          fi
 
       - name: Start
         id: start
@@ -161,7 +156,8 @@ jobs:
             return 1
           }
 
-          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" "$RUNNER_TEMP/codex-web/node_modules/.bin/codex-web"
+          codex_bin=$(node -pe "const b=require('$RUNNER_TEMP/codex-web/package.json').bin; typeof b==='string'?b:b['codex-web']||Object.values(b)[0]")
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" node "$RUNNER_TEMP/codex-web/$codex_bin"
           start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
 
           tunnel files-tunnel 8081; files_url=$url

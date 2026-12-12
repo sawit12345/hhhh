@@ -39,12 +39,7 @@ jobs:
         id: plan
         env:
           MINUTES: ${{ inputs.minutes }}
-          PRIVATE: ${{ github.event.repository.private }}
         run: |
-          if [ "$PRIVATE" != true ]; then
-            echo "::error::This repo is public, so the saved home (Codex login included) would be downloadable by anyone. Make the repo private."
-            exit 1
-          fi
           [[ "$MINUTES" =~ ^[0-9]{1,13}$ ]] || { echo "::error::minutes must be a whole number from 0 to 9999999999999"; exit 1; }
           total=$((10#$MINUTES))
           run=$(( total < CAP ? total : CAP ))

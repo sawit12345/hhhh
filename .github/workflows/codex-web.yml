@@ -68,7 +68,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install tools
         run: |
@@ -76,6 +76,16 @@ jobs:
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
           sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
           curl -fsSL https://github.com/filebrowser/filebrowser/releases/latest/download/linux-amd64-filebrowser.tar.gz | sudo tar -xz -C /usr/local/bin filebrowser
+
+      - name: Find upstream commit
+        id: upstream
+        run: echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)" >> "$GITHUB_OUTPUT"
+
+      # codex-web builds itself at install time (download, patch, two builds), so keep that install between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/npm
+          key: codex-web-npm-${{ steps.upstream.outputs.sha }}
 
       - name: Serve
         id: serve
@@ -87,62 +97,73 @@ jobs:
           logs="$RUNNER_TEMP/logs"
           mkdir -p "$logs"
           rm -f "$HOME_DIR/STOP"
-          pids=()
+          declare -A pid
 
-          start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 & pids+=($!); }
+          start() { local n=$1; shift; setsid "$@" >"$logs/$n.log" 2>&1 & pid[$n]=$!; }
           stop() {
-            for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+            for p in "${pid[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
             sleep 5
-            for p in "${pids[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
+            for p in "${pid[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
           }
           trap stop EXIT
 
-          wait_up() {
-            for _ in $(seq 300); do
-              curl -s -o /dev/null "http://127.0.0.1:$1" && return 0
-              sleep 2
+          # Sets $url.
+          await_url() {
+            for _ in $(seq 60); do
+              url=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' "$logs/$1.log" | grep -v '^https://api\.' | head -n1 || true)
+              if [ -n "$url" ]; then return 0; fi
+              sleep 1
             done
-            echo "::error::$2 did not start"
-            tail -n 60 "$logs/$2.log"
+            echo "::error::$1 produced no URL"
+            tail -n 60 "$logs/$1.log"
             return 1
           }
 
-          # Sets $url. Not a command substitution, so $pids keeps the tunnel.
-          tunnel() {
-            start "$1-tunnel" cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$2"
-            for _ in $(seq 60); do
-              url=$(grep -ohE 'https://[a-z0-9-]+\.trycloudflare\.com' "$logs/$1-tunnel.log" | grep -v '^https://api\.' | head -n1 || true)
-              [ -n "$url" ] && return 0
-              sleep 1
+          wait_up() {
+            local t0=$SECONDS
+            while [ $((SECONDS - t0)) -lt 600 ]; do
+              if curl -s -o /dev/null -m 5 "http://127.0.0.1:$1"; then
+                echo "$2 is ready at ${SECONDS}s"
+                return 0
+              fi
+              if ! kill -0 "${pid[$2]}" 2>/dev/null; then
+                echo "::error::$2 exited during startup"
+                tail -n 60 "$logs/$2.log"
+                return 1
+              fi
+              echo "$2 starting, ${SECONDS}s so far. Last log line"
+              tail -n 1 "$logs/$2.log" | cut -c1-200
+              sleep 10
             done
-            echo "::error::$1 tunnel produced no URL"
-            tail -n 60 "$logs/$1-tunnel.log"
+            echo "::error::$2 did not start in 10 minutes"
+            tail -n 60 "$logs/$2.log"
             return 1
           }
 
           start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" npm_config_cache="$RUNNER_TEMP/npm" npx --yes github:0xcaff/codex-web
           start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
-          wait_up 8214 codex-web
-          wait_up 8081 filebrowser
-          tunnel codex 8214; codex_url=$url
-          tunnel files 8081; files_url=$url
+          start files-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8081
+          start codex-tunnel cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8214
 
-          {
-            echo "### Session is up until $(date -u -d "@$end" '+%H:%M UTC')"
-            echo "- Codex: $codex_url"
-            echo "- Files: $files_url"
-            echo "- To stop early and save, create a file named STOP in the file manager."
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "::notice title=Codex::$codex_url"
+          await_url files-tunnel; files_url=$url
+          await_url codex-tunnel; codex_url=$url
+          echo "Up until $(date -u -d "@$end" '+%H:%M UTC'). To stop early and save, create a file named STOP in the file manager."
+          echo "FILES  $files_url"
+          echo "CODEX  $codex_url  (still starting, wait for the line below)"
           echo "::notice title=Files::$files_url"
+          echo "::notice title=Codex::$codex_url"
+
+          wait_up 8081 filebrowser
+          wait_up 8214 codex-web
+          echo "CODEX IS READY  $codex_url"
 
           while [ "$(date +%s)" -lt "$end" ]; do
             if [ -e "$HOME_DIR/STOP" ]; then
               echo "stopped=true" >> "$GITHUB_OUTPUT"
               break
             fi
-            for p in "${pids[@]}"; do
-              kill -0 "$p" 2>/dev/null || { echo "::error::a service exited"; tail -n 40 "$logs"/*.log; exit 1; }
+            for n in "${!pid[@]}"; do
+              kill -0 "${pid[$n]}" 2>/dev/null || { echo "::error::$n exited"; tail -n 40 "$logs/$n.log"; exit 1; }
             done
             sleep 15
           done

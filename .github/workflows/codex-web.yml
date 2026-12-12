@@ -138,8 +138,7 @@ jobs:
           }
 
           wait_up() {
-            local t0=$SECONDS
-            local p
+            local t0=$SECONDS dumped=0 p
             p=$(awk -v n="$2" '$1 == n { print $2 }' "$RUNNER_TEMP/pids")
             while [ $((SECONDS - t0)) -lt 600 ]; do
               if curl -s -o /dev/null -m 5 "http://127.0.0.1:$1"; then
@@ -153,6 +152,10 @@ jobs:
               fi
               echo "$2 starting, $(($(date +%s) - START))s into the run. Last log line"
               tail -n 1 "$logs/$2.log" | cut -c1-200
+              if [ "$dumped" -eq 0 ] && [ $((SECONDS - t0)) -ge 30 ]; then
+                dumped=1
+                tail -n 30 "$logs/$2.log"
+              fi
               sleep 2
             done
             echo "::error::$2 did not start in 10 minutes"
@@ -161,7 +164,7 @@ jobs:
           }
 
           codex_bin=$(node -pe "const b=require('$RUNNER_TEMP/codex-web/package.json').bin; typeof b==='string'?b:b['codex-web']||Object.values(b)[0]")
-          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" XDG_STATE_HOME="$RUNNER_TEMP/state" node "$RUNNER_TEMP/codex-web/$codex_bin"
+          start codex-web env -C "$HOME_DIR" HOME="$HOME_DIR" XDG_CACHE_HOME="$RUNNER_TEMP/cache" XDG_STATE_HOME="$RUNNER_TEMP/state" CODEX_CLI_PATH="$(command -v codex)" node "$RUNNER_TEMP/codex-web/$codex_bin"
           start filebrowser filebrowser --noauth -d "$RUNNER_TEMP/filebrowser.db" -r "$HOME_DIR" -a 127.0.0.1 -p 8081
 
           tunnel files-tunnel 8081; files_url=$url

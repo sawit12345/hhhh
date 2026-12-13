@@ -43,14 +43,11 @@ jobs:
           [[ "$MINUTES" =~ ^[0-9]{1,13}$ ]] || { echo "::error::minutes must be a whole number from 0 to 9999999999999"; exit 1; }
           total=$((10#$MINUTES))
           run=$(( total < CAP ? total : CAP ))
-          sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)
-          codex_ver=$(curl -fsSL "https://raw.githubusercontent.com/0xcaff/codex-web/$sha/nix/codex/default.nix" 2>/dev/null | sed -n 's/.*version = "\([^"]*\)".*/\1/p' | head -n1 || true)
           {
             echo "start=$(date +%s)"
             echo "run=$run"
             echo "left=$((total - run))"
-            echo "sha=$sha"
-            echo "codex_ver=${codex_ver:-latest}"
+            echo "sha=$(git ls-remote https://github.com/0xcaff/codex-web HEAD | cut -f1)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore home
@@ -85,9 +82,8 @@ jobs:
       - name: Install tools
         env:
           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-          CODEX_VER: ${{ steps.plan.outputs.codex_ver }}
         run: |
-          npm install -g "@openai/codex@$CODEX_VER" --no-audit --no-fund &
+          npm install -g @openai/codex --no-audit --no-fund &
           p1=$!
           curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared" &
           p2=$!
